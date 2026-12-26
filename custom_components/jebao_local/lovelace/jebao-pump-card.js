@@ -34,7 +34,7 @@ const ENTITY_RE = /^(switch|select|number|binary_sensor|fan|sensor)\.jebao_([a-z
 // reach the browser?" is the first question to settle whenever the card
 // misbehaves after an upgrade - this answers it without guesswork. Keep in
 // step with CARD_VERSION in panel.py, which is what busts that cache.
-const CARD_BUILD = "0.8.0";
+const CARD_BUILD = "0.9.0";
 
 // Cosmetic English labels for the wave-mode enum - the device's Mode select
 // only speaks these Chinese strings (see custom_components/jebao_local/
@@ -265,86 +265,233 @@ function discoverPumpsDetailed(hass, dids) {
     }
   }
 
-  // 1. State attributes published by the integration.
-  const tagged = new Map();
+  // The tags, indexed per entity, ready to be laid over whatever the
+  // registry says.
+  const tagOf = new Map(); // entity_id -> {did, role}
   for (const entityId of Object.keys(states)) {
     const attrs = states[entityId] && states[entityId].attributes;
     if (!attrs || !attrs[DID_ATTR] || !attrs[ROLE_ATTR]) continue;
     diag.tagged++;
-    const did = String(attrs[DID_ATTR]);
-    if (!tagged.has(did)) tagged.set(did, { did, ids: [], names: [], entities: {} });
-    const pump = tagged.get(did);
-    pump.ids.push(entityId);
-    pump.entities[String(attrs[ROLE_ATTR]).toLowerCase()] = entityId;
-    if (attrs.friendly_name) pump.names.push(String(attrs.friendly_name));
+    tagOf.set(entityId, { did: String(attrs[DID_ATTR]), role: String(attrs[ROLE_ATTR]).toLowerCase() });
   }
-  if (tagged.size) {
+
+  const friendlyName = (entityId) => {
+    const attrs = states[entityId] && states[entityId].attributes;
+    return attrs && attrs.friendly_name ? String(attrs.friendly_name) : null;
+  };
+  const match = (did, deviceId) => !want
+    || want.has(String(did).toLowerCase())
+    || (deviceId && want.has(String(deviceId).toLowerCase()));
+
+  const pumps = [];
+
+  // 1. Group by device from the entity registry, name the pump from the tags.
+  //
+  // The registry is what makes a pump that is *currently offline* still
+  // appear: a pump that was unreachable when Home Assistant started has no
+  // state objects at all (its config entry is still retrying), and one that
+  // drops later has states but no attributes, because Home Assistant drops
+  // extra_state_attributes from an unavailable entity. Either way its tags
+  // are gone, so tags alone would make a pump vanish from the card at
+  // exactly the moment you most want to look at it. The registry entries
+  // persist through both.
+  //
+  // The tags are what make it correct: they give the pump id and each
+  // entity's role without reading an entity_id, so a renamed device is
+  // still understood. Entities with no tag fall back to the shared-prefix
+  // trick, which is all that is available for them.
+  if (registryEntities) {
+    const byDevice = new Map();
+    for (const [entityId, ent] of Object.entries(registryEntities)) {
+      if (ent.platform !== "jebao_local" || !ent.device_id) continue;
+      if (!byDevice.has(ent.device_id)) byDevice.set(ent.device_id, []);
+      byDevice.get(ent.device_id).push(entityId);
+    }
+    if (byDevice.size) {
+      diag.source = diag.tagged ? "registry + state attributes" : "registry";
+      for (const [deviceId, entityIds] of byDevice) {
+        const device = registryDevices ? registryDevices[deviceId] : null;
+        const tag = entityIds.map((id) => tagOf.get(id)).find(Boolean);
+        const did = (tag && tag.did) || didOf(device, entityIds, deviceId);
+        // A dids: list may name the pump id or the Home Assistant device id,
+        // since the pump id is no longer visible in the entity ids.
+        if (!match(did, deviceId)) continue;
+        const entities = {};
+        const suffixes = suffixesFor(entityIds);
+        entityIds.forEach((entityId, k) => {
+          const own = tagOf.get(entityId);
+          entities[own ? own.role : suffixes[k]] = entityId;
+        });
+        pumps.push({
+          did,
+          name: deviceNameFrom(
+            hass, deviceId, entityIds.map(friendlyName).filter(Boolean), did,
+          ),
+          deviceId,
+          entities,
+        });
+      }
+    }
+  }
+
+  // 2. No entity registry (or no jebao entities in it) - group by the tags
+  // alone. Correct, but blind to a pump that is currently offline.
+  if (!pumps.length && tagOf.size) {
     diag.source = "state attributes";
-    const pumps = [];
+    const tagged = new Map();
+    for (const [entityId, tag] of tagOf) {
+      if (!tagged.has(tag.did)) tagged.set(tag.did, { did: tag.did, ids: [], entities: {} });
+      const pump = tagged.get(tag.did);
+      pump.ids.push(entityId);
+      pump.entities[tag.role] = entityId;
+    }
     for (const pump of tagged.values()) {
       const deviceId = deviceIdFrom(hass, pump.ids);
-      // A dids: list may name the pump's did or its HA device id - the did
-      // is no longer visible in the entity ids for someone to copy.
-      if (want && !want.has(pump.did.toLowerCase()) &&
-          !(deviceId && want.has(String(deviceId).toLowerCase()))) continue;
+      if (!match(pump.did, deviceId)) continue;
       pumps.push({
         did: pump.did,
-        name: deviceNameFrom(hass, deviceId, pump.names, pump.did),
+        name: deviceNameFrom(hass, deviceId, pump.ids.map(friendlyName).filter(Boolean), pump.did),
         deviceId,
         entities: pump.entities,
       });
     }
-    diag.filtered = Boolean(want) && !pumps.length;
-    return { pumps: pumps.sort((a, b) => a.name.localeCompare(b.name)), diag };
   }
 
-  // 3. No registries at all - pattern-match straight out of hass.states.
-  // Nothing else is available there, so this one still depends on the
-  // original entity id naming and cannot see a renamed device.
-  if (!registryEntities || !registryDevices) {
+  // 3. Nothing else to go on - pattern-match straight out of hass.states.
+  // Only works while ids still look like jebao_<did>_<suffix>, so this one
+  // cannot see a renamed device.
+  if (!pumps.length && !tagOf.size && !diag.registryJebao) {
     diag.source = "entity_id pattern";
     const matched = new Map();
     for (const entityId of Object.keys(states)) {
       const m = entityId.match(ENTITY_RE);
       if (!m) continue;
       const [, , did, suffix] = m;
-      if (want && !want.has(did)) continue;
+      if (!match(did, null)) continue;
       if (!matched.has(did)) matched.set(did, { did, name: did, deviceId: null, entities: {} });
       matched.get(did).entities[suffix] = entityId;
     }
-    const pumps = [...matched.values()].sort((a, b) => a.name.localeCompare(b.name));
-    diag.filtered = Boolean(want) && !pumps.length;
-    return { pumps, diag };
+    pumps.push(...matched.values());
   }
 
-  // 2. The registries.
-  diag.source = "registry";
-  const byDevice = new Map();
-  for (const [entityId, ent] of Object.entries(registryEntities)) {
-    if (ent.platform !== "jebao_local" || !ent.device_id) continue;
-    if (!byDevice.has(ent.device_id)) byDevice.set(ent.device_id, []);
-    byDevice.get(ent.device_id).push(entityId);
-  }
-
-  const pumps = [];
-  for (const [deviceId, entityIds] of byDevice) {
-    const device = registryDevices[deviceId];
-    const did = didOf(device, entityIds, deviceId);
-    // A dids: list may name either, since the did is no longer visible in
-    // the entity ids once a device has been renamed.
-    if (want && !want.has(String(did).toLowerCase()) && !want.has(String(deviceId).toLowerCase())) continue;
-    const entities = {};
-    const suffixes = suffixesFor(entityIds);
-    entityIds.forEach((entityId, k) => { entities[suffixes[k]] = entityId; });
-    pumps.push({
-      did,
-      name: (device && (device.name_by_user || device.name)) || did,
-      deviceId,
-      entities,
-    });
-  }
   diag.filtered = Boolean(want) && !pumps.length;
   return { pumps: pumps.sort((a, b) => a.name.localeCompare(b.name)), diag };
+}
+
+// -- is this pump reachable, and if not, what is known about it ------------
+//
+// The integration has always recorded this - when the pump last answered,
+// when it dropped, and whether it fell off the network or just stopped
+// answering - but only on diagnostic sensors nobody looks at until something
+// is already wrong. The card showed an unreachable pump as a set of dead
+// controls, or (0.8.0) not at all.
+
+// Entities that stay available while the pump is down, because describing
+// the outage is their job. Everything else going unavailable is the outage.
+const ALWAYS_AVAILABLE = new Set([
+  "connectivity", "last_contact", "dropouts", "reliability", "response_time",
+  "ipaddress", "macaddress",
+]);
+
+const parseTime = (value) => {
+  if (!value || value === "unknown" || value === "unavailable") return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+};
+
+// Returns null for a reachable pump, otherwise
+// {loaded, since, lastContact, kind} - times in ms, any of them null when
+// not known. `loaded: false` means Home Assistant has no state for any of
+// the pump's entities at all (its config entry is disabled or failed).
+function pumpOutage(hass, pump, nowMs) {
+  const states = (hass && hass.states) || {};
+  const roles = Object.entries(pump.entities || {});
+  if (!roles.some(([, id]) => states[id])) {
+    return { loaded: false, since: null, lastContact: null, kind: null };
+  }
+  const stateOf = (role) => (pump.entities[role] ? states[pump.entities[role]] : null);
+  const conn = stateOf("connectivity");
+  let offline;
+  if (conn && (conn.state === "on" || conn.state === "off")) {
+    offline = conn.state === "off";
+  } else {
+    // An integration from before the Connectivity sensor: go by the
+    // controls, which are all unavailable exactly when the pump is.
+    const controls = roles
+      .filter(([role]) => !ALWAYS_AVAILABLE.has(role))
+      .map(([, id]) => states[id])
+      .filter(Boolean);
+    offline = controls.length > 0 && controls.every((st) => st.state === "unavailable");
+  }
+  if (!offline) return null;
+
+  const drops = (stateOf("dropouts") || {}).attributes || {};
+  const link = (conn || {}).attributes || {};
+  const lastSeen = stateOf("last_contact");
+  let since = parseTime(drops.offline_since);
+  if (since === null && typeof link.downtime_seconds === "number") {
+    since = nowMs - link.downtime_seconds * 1000;
+  }
+  return {
+    loaded: true,
+    since,
+    lastContact:
+      parseTime(drops.last_contact) ?? parseTime(link.last_contact) ?? parseTime(lastSeen && lastSeen.state),
+    kind: drops.last_failure || null,
+  };
+}
+
+function fmtDuration(ms) {
+  const minutes = Math.floor(Math.max(0, ms) / 60000);
+  if (minutes < 1) return "less than a minute";
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ${minutes % 60}m`;
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+}
+
+// A time of day if it was today, otherwise the date as well - "last seen
+// 14:02" is only an answer if you know which day.
+function fmtWhen(ms, nowMs) {
+  const when = new Date(ms), now = new Date(nowMs);
+  const time = `${pad2(when.getHours())}:${pad2(when.getMinutes())}`;
+  if (when.toDateString() === now.toDateString()) return time;
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${days[when.getDay()]} ${when.getDate()} ${months[when.getMonth()]} ${time}`;
+}
+
+// What the two kinds of failure the integration can tell apart mean to
+// someone standing at the tank.
+const OUTAGE_KIND = {
+  off_network: "Not on the network - check its power and WiFi",
+  no_response: "On the network, but not answering",
+};
+
+// The lines an unreachable pump shows in place of its controls.
+function outageLines(outage, nowMs) {
+  if (!outage.loaded) {
+    return {
+      headline: "Not loaded in Home Assistant",
+      detail: ["Check this pump on the integration page (Settings \u2192 Devices & Services)."],
+    };
+  }
+  const detail = [];
+  const facts = [];
+  if (OUTAGE_KIND[outage.kind]) facts.push(OUTAGE_KIND[outage.kind]);
+  if (outage.lastContact !== null) facts.push(`last seen ${fmtWhen(outage.lastContact, nowMs)}`);
+  if (facts.length) detail.push(facts.join(" \u00b7 "));
+  detail.push(
+    outage.lastContact !== null
+      ? "It keeps running its stored program. Controls return when it reconnects."
+      : "It has not answered since Home Assistant started."
+  );
+  return {
+    headline: outage.since !== null
+      ? `Unreachable for ${fmtDuration(nowMs - outage.since)}`
+      : "Unreachable",
+    detail,
+  };
 }
 
 // What an empty card says. "No pumps found" on its own is the one thing you
@@ -357,9 +504,16 @@ function emptyStateHtml(hass, dids) {
   if (!hass) {
     lines.push("Waiting for Home Assistant.");
   } else if (diag.filtered) {
+    // Say what there *is* - a stale pump id in a saved card config is only
+    // actionable if you can see the ones that would work.
+    const available = discoverPumpsDetailed(hass, null).pumps;
     lines.push(
-      `This card is set to show only ${esc((dids || []).join(", "))}, and no pump matched. ` +
-      `Edit the card and choose the pump again (or "All pumps").`
+      `This card is set to show only ${esc((dids || []).join(", "))}, and no pump matched.`
+    );
+    lines.push(
+      available.length
+        ? `Edit the card and pick one of: ${available.map((p) => esc(p.name)).join(", ")} (or "All pumps").`
+        : "No pumps were found at all, so there is nothing to pick yet."
     );
   } else {
     lines.push("No jebao_local pumps found. Add one via Settings &rarr; Devices &amp; Services first.");
@@ -867,6 +1021,26 @@ class JebaoPumpCard extends HTMLElement {
     const countdown = this._feedCountdownText(pump.did);
     const title = this._config.name && this._pumps().length === 1 ? this._config.name : pump.name;
 
+    // An unreachable pump shows what is known about the outage in place of
+    // its controls. The controls would all be dead, and its schedule reads
+    // as "none set" once the sensor behind it has gone unavailable - which
+    // is a worse thing to show than nothing.
+    const outage = pumpOutage(this._hass, pump, Date.now());
+    if (outage) {
+      const lines = outageLines(outage, Date.now());
+      return `
+        <div class="pump offline" data-did="${esc(pump.did)}">
+          <div class="pump-head">
+            <span class="pump-name">${esc(title)}</span>
+            <span class="badge-off">Offline</span>
+          </div>
+          <div class="outage">
+            <div class="outage-main">${esc(lines.headline)}</div>
+            ${lines.detail.map((line) => `<div class="outage-sub">${esc(line)}</div>`).join("")}
+          </div>
+        </div>`;
+    }
+
     return `
       <div class="pump" data-did="${pump.did}">
         <div class="pump-head">
@@ -1302,6 +1476,12 @@ class JebaoPumpCard extends HTMLElement {
       .pump-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
       .pump-name { font-size: 1.05rem; font-weight: 500; color: var(--primary-text-color); }
       .faults { color: var(--error-color, #db4437); font-size: 0.85rem; margin: 2px 0 8px; }
+      .badge-off { margin-left: auto; padding: 3px 10px; border-radius: 999px; font-size: 0.78rem;
+        font-weight: 500; color: var(--error-color, #db4437);
+        border: 1px solid var(--error-color, #db4437); }
+      .outage { border-left: 3px solid var(--error-color, #db4437); padding: 4px 0 4px 10px; margin: 4px 0 2px; }
+      .outage-main { color: var(--primary-text-color); font-size: 0.95rem; font-weight: 500; }
+      .outage-sub { color: var(--secondary-text-color); font-size: 0.85rem; line-height: 1.5; }
       .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
       .row label { font-size: 0.85rem; color: var(--secondary-text-color); min-width: 110px; }
       .row .val { font-variant-numeric: tabular-nums; font-size: 0.85rem; min-width: 46px; text-align: right; color: var(--secondary-text-color); }
@@ -1433,13 +1613,27 @@ class JebaoPumpCardEditor extends HTMLElement {
     }
 
     const pumps = discoverPumps(this._hass, null);
-    const currentDid = ((this._config.dids || [])[0] || "").toLowerCase();
+    const configured = String((this._config.dids || [])[0] || "");
+    // Pump ids are mixed case (8MEhvOWgj4RE7LgwO0zMh8), and an entity_id
+    // only ever carries a lowercased copy - so a dids: value saved by an
+    // older card, or typed by hand, may differ in case from the real one.
+    // Match on the folded form, but always hand the <select> an option
+    // value that exists, or it lands on selectedIndex -1 and renders blank
+    // with no hint that anything is wrong.
+    const current = pumps.find((p) => p.did.toLowerCase() === configured.toLowerCase());
     const sel = this.shadowRoot.getElementById("pumpSel");
     const focused = this.shadowRoot.activeElement === sel;
-    sel.innerHTML =
-      `<option value="">All pumps</option>` +
-      pumps.map((p) => `<option value="${p.did}" ${p.did === currentDid ? "selected" : ""}>${p.name} (${p.did})</option>`).join("");
-    if (!focused) sel.value = currentDid || "";
+    const options = [`<option value="">All pumps</option>`].concat(
+      pumps.map((p) => `<option value="${esc(p.did)}">${esc(p.name)} (${esc(p.did)})</option>`)
+    );
+    // A configured pump that no longer exists stays visible and selected,
+    // rather than silently reading as "All pumps" while the saved config
+    // still points at it.
+    if (configured && !current) {
+      options.push(`<option value="${esc(configured)}">${esc(configured)} - not found</option>`);
+    }
+    sel.innerHTML = options.join("");
+    if (!focused) sel.value = current ? current.did : configured || "";
 
     const nameInput = this.shadowRoot.getElementById("nameInput");
     if (this.shadowRoot.activeElement !== nameInput) nameInput.value = this._config.name || "";

@@ -34,7 +34,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     scan_interval = entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL)
     coordinator = JebaoLocalCoordinator(hass, entry, scan_interval)
     await coordinator.async_load_schema()
-    await coordinator.async_config_entry_first_refresh()
+    # Not async_config_entry_first_refresh(): that raises ConfigEntryNotReady
+    # when the pump does not answer, which leaves the entry "retrying setup"
+    # with no entities at all. A pump that is unreachable when Home Assistant
+    # starts is then the one pump with no Connectivity sensor, no last-contact
+    # time and no outage on record - and it vanished from the card entirely,
+    # which is how this was found. Everything an entity needs to exist comes
+    # from the bundled schema, not from the pump, so the entry can always
+    # load: the controls show as unavailable, the diagnostics describe the
+    # outage, and normal polling picks the pump up when it comes back.
+    await coordinator.async_refresh()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
@@ -67,35 +76,46 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     async_at_started(hass, _resume)
 
-    # Entries added before the MAC was captured during discovery have none
-    # stored, so their device page shows no MAC while newer ones do. Fill
-    # it in from the device itself, in the background so it never delays
-    # startup or fails setup if the pump is briefly unreachable.
-    if not entry.data.get(CONF_MAC):
-        entry.async_create_background_task(
-            hass, _async_backfill_mac(hass, entry), f"{DOMAIN}_backfill_mac"
-        )
+    # Ask the pump about itself, in the background so it never delays
+    # startup or fails setup if the pump is briefly unreachable. Two things
+    # come back: its firmware version, for the device page, and its MAC -
+    # entries added before the MAC was captured during discovery have none
+    # stored, so their device page shows no MAC while newer ones do.
+    entry.async_create_background_task(
+        hass, _async_read_device_facts(hass, entry, coordinator), f"{DOMAIN}_device_facts"
+    )
     return True
 
 
-async def _async_backfill_mac(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Ask the pump for its MAC and persist it onto the config entry.
+async def _async_read_device_facts(
+    hass: HomeAssistant, entry: ConfigEntry, coordinator: JebaoLocalCoordinator
+) -> None:
+    """One directed discovery probe: firmware for the device page, and the
+    MAC for entries that predate it being stored.
 
-    Updating the entry triggers the update listener, which reloads it -
-    that's what gets the MAC onto the device registry entry. Only ever
-    runs once per entry, since afterwards CONF_MAC is set.
+    Persisting a MAC updates the entry, which triggers the update listener
+    and reloads it - that's what gets the MAC onto the device registry
+    entry. It only ever happens once per entry, since afterwards CONF_MAC is
+    set; the firmware is picked up by the reloaded entry's own probe.
     """
     host = entry.data.get(CONF_HOST)
     if not host:
         return
-    device = await discover_one(host, timeout=DISCOVERY_TIMEOUT)
-    if device is None or not device.mac_hex:
-        _LOGGER.debug("MAC backfill: %s did not answer discovery, will retry next start", host)
+    try:
+        device = await discover_one(host, timeout=DISCOVERY_TIMEOUT)
+    except OSError as err:
+        _LOGGER.debug("Device facts: probing %s failed: %s", host, err)
         return
-    _LOGGER.info("Filling in the missing MAC for %s (%s)", entry.title, host)
-    hass.config_entries.async_update_entry(
-        entry, data={**entry.data, CONF_MAC: device.mac_hex}
-    )
+    if device is None:
+        _LOGGER.debug("Device facts: %s did not answer discovery, will retry next start", host)
+        return
+    if not entry.data.get(CONF_MAC) and device.mac_hex:
+        _LOGGER.info("Filling in the missing MAC for %s (%s)", entry.title, host)
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_MAC: device.mac_hex}
+        )
+        return
+    coordinator.note_device(device)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

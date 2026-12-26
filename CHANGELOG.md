@@ -2,6 +2,69 @@
 
 All notable changes to this project are documented here.
 
+## 0.9.0
+
+- **Fixed: a pump that was offline when Home Assistant started was missing
+  from the card, and a card set to show only that pump said "no pump
+  matched".** Setup gave up and retried later when a pump did not answer,
+  which left it with no entities at all - and 0.8.0's card found pumps by
+  what their entities publish, so it had nothing to find. Two changes:
+  - **A pump now always loads, reachable or not.** Its controls show as
+    unavailable, its Connectivity sensor reads Disconnected, and normal
+    polling picks it up when it returns - no reload needed. Previously the
+    one pump that was down was also the one pump with no outage on record.
+    *Behaviour change:* the integration page no longer shows "Retrying
+    setup" for an unreachable pump; look at its Connectivity sensor (or the
+    card) instead.
+  - **The card finds pumps from Home Assistant's registries and overlays
+    what the entities publish**, instead of relying on either alone, so a
+    pump whose entities have no state is still listed.
+- **Fixed: the card editor's Pump dropdown was blank** when the saved pump
+  id differed from the list only by letter case (pump ids are mixed-case;
+  entity ids carry a lowercased copy). A saved pump that no longer exists
+  is now shown as "… - not found" rather than as an empty box, and the
+  "no pump matched" message lists the pumps that *are* available.
+- **An unreachable pump says so on the card.** In place of a set of dead
+  controls it shows an Offline badge, how long it has been unreachable,
+  whether it has dropped off the network (check power and WiFi) or is on
+  the network but not answering, and when it was last seen. The schedule
+  section is hidden while it is down, since it would read "none set".
+- **New: Reliability sensor.** Uptime over the last 24 hours as a
+  percentage, with the 7-day figure, outage counts, total downtime and the
+  longest outage as attributes. The Dropouts count only ever goes up and
+  cannot tell six seconds from six hours; a percentage can be compared
+  between pumps and graphed. It only counts time the pump was actually
+  being watched, so it starts honest rather than at a spotless week. The
+  outage log it is worked out from now keeps 50 entries instead of 20.
+- **New: Download diagnostics** (device page → ⋮ → Download diagnostics).
+  One file with the integration and card versions, what Home Assistant has
+  registered for the pump, every entity's current state and whether the
+  card can see it, the last decoded status, why polling is failing and the
+  outage history. The pump's cloud id and MAC are removed everywhere they
+  appear, including inside entity ids and error text; the LAN address is
+  kept.
+- **Changed: the "pump offline" notification now waits 5 minutes** before
+  it appears, so a WiFi blip does not raise one. Under **Configure** on
+  each pump you can change the delay (0 = immediately, as before) or switch
+  the notification off. The `jebao_local_dropout` and
+  `jebao_local_reconnected` events are unchanged and still fire the moment
+  it happens.
+- **Fixed: the downtime figures froze while a pump stayed down.** Home
+  Assistant only tells entities about the first failed poll in a run, so
+  "offline for" stopped at the moment of the drop until the pump returned.
+- **New: firmware and hardware versions on the device page**, read from the
+  pump's discovery reply (which was already being received and discarded).
+  Useful for spotting whether the pumps that drop share a firmware.
+- **Schedule and program writes are now read back.** A control frame is
+  acknowledged when it is received, not when it is acted on, so a pump that
+  took only part of a program would have been left running half of it with
+  nothing to say so. After writing, the slots are read back and compared;
+  any that did not take are re-sent one per frame, and if they still do not
+  match the service call fails naming the slots, instead of reporting
+  success. A program that could not be confirmed does not switch the
+  pump's timer on. **Schedule writes have still not been run against a real
+  pump** - this makes a failure visible; it does not prove the writes work.
+
 ## 0.8.0
 
 - **Fixed (properly this time): the card could still find no pumps.** 0.7.1

@@ -13,17 +13,19 @@ config entry, since services are domain-wide.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .coordinator import JebaoLocalCoordinator
 from .jebao_gizwits.clock import HMS_ATTR, YMD_ATTR, encode_clock
+from .jebao_gizwits.session import ProtocolError
 from .jebao_gizwits.schedule import (
     SLOT_COUNT,
     clear_slot,
@@ -294,10 +296,93 @@ def _timer_switch_attr(coordinator: JebaoLocalCoordinator) -> str | None:
     return find_attr_name(coordinator.schema, ("timeron", "timer_on", "timer"), "bool")
 
 
-async def _write_slots(coordinator: JebaoLocalCoordinator, slots: dict[str, bytes]) -> None:
+# How long to give a pump to show what it was just told, and how often to
+# look. Module-level so tests can run without waiting.
+_VERIFY_READS = 3
+_VERIFY_DELAY = 0.6
+
+
+async def _send_slots(
+    coordinator: JebaoLocalCoordinator, slots: dict[str, bytes], batch: int
+) -> None:
     items = list(slots.items())
-    for start in range(0, len(items), _SLOT_WRITE_BATCH):
-        await coordinator.async_write(dict(items[start : start + _SLOT_WRITE_BATCH]))
+    for start in range(0, len(items), batch):
+        await coordinator.async_write(dict(items[start : start + batch]))
+
+
+def _slot_matches(expected: bytes, actual: object) -> bool:
+    actual = bytes(actual) if isinstance(actual, (bytes, bytearray)) else b""
+    if not is_slot_enabled(expected):
+        # A cleared slot only has to read back as cleared - what a pump
+        # leaves in the bytes of a disabled slot is its own business.
+        return not is_slot_enabled(actual)
+    return actual == expected
+
+
+async def _unconfirmed(
+    coordinator: JebaoLocalCoordinator, slots: dict[str, bytes]
+) -> dict[str, object]:
+    """Read the pump back and return the slots that don't hold what was
+    written (name -> what it holds instead). Empty means all confirmed."""
+    wrong: dict[str, object] = {}
+    for attempt in range(_VERIFY_READS):
+        if attempt:
+            await asyncio.sleep(_VERIFY_DELAY)
+        data = await coordinator.async_read_status()
+        wrong = {
+            name: data.get(name)
+            for name, expected in slots.items()
+            if not _slot_matches(expected, data.get(name))
+        }
+        if not wrong:
+            break
+    return wrong
+
+
+def _hex(value: object) -> str:
+    return bytes(value).hex() if isinstance(value, (bytes, bytearray)) else repr(value)
+
+
+async def _write_slots(coordinator: JebaoLocalCoordinator, slots: dict[str, bytes]) -> None:
+    """Write schedule slots and confirm the pump actually took them.
+
+    A control frame is fire-and-forget: the pump acknowledges receiving it,
+    not acting on it. Several slots are sent per frame to save round trips
+    (_SLOT_WRITE_BATCH), which is an assumption about what the firmware
+    accepts, not something the protocol promises - so a pump that takes only
+    part of a batch would be left running half a program, with nothing to
+    say so. Reading the slots back turns that into something visible, and a
+    retry one slot per frame gets the program on anyway if batching was the
+    problem.
+    """
+    if not slots:
+        return
+    await _send_slots(coordinator, slots, _SLOT_WRITE_BATCH)
+    try:
+        wrong = await _unconfirmed(coordinator, slots)
+        if wrong and _SLOT_WRITE_BATCH > 1:
+            _LOGGER.warning(
+                "%s did not take %d of %d schedule slot(s) sent %d per frame (%s) - "
+                "resending those one per frame",
+                coordinator.schema.name_en, len(wrong), len(slots), _SLOT_WRITE_BATCH,
+                ", ".join(sorted(wrong)),
+            )
+            await _send_slots(coordinator, {n: slots[n] for n in wrong}, 1)
+            wrong = await _unconfirmed(coordinator, slots)
+    except (OSError, ProtocolError, TimeoutError) as err:
+        raise HomeAssistantError(
+            f"The schedule was sent to {coordinator.schema.name_en}, but it could not "
+            f"be read back to confirm it ({err}). Check the Schedule on the pump before "
+            "relying on it."
+        ) from err
+    if wrong:
+        first = sorted(wrong)[0]
+        raise HomeAssistantError(
+            f"{coordinator.schema.name_en} did not confirm {len(wrong)} of {len(slots)} "
+            f"schedule slot(s): {', '.join(sorted(wrong))}. "
+            f"{first} was sent {slots[first].hex()} and reads back {_hex(wrong[first])}. "
+            "The schedule on the pump may be incomplete."
+        )
 
 
 def async_register_services(hass: HomeAssistant) -> None:
@@ -327,13 +412,13 @@ def async_register_services(hass: HomeAssistant) -> None:
             )
         except ValueError as err:
             raise ServiceValidationError(str(err)) from err
-        await coordinator.async_write({attr_name: raw})
+        await _write_slots(coordinator, {attr_name: raw})
 
     async def _handle_clear_schedule_slot(call: ServiceCall) -> None:
         coordinator = _resolve_coordinator(hass, call.data[ATTR_DEVICE_ID])
         attr_name = _require_schedule_support(coordinator, call.data[ATTR_SLOT])
-        await coordinator.async_write(
-            {attr_name: clear_slot(schedule_slot_len(coordinator.schema))}
+        await _write_slots(
+            coordinator, {attr_name: clear_slot(schedule_slot_len(coordinator.schema))}
         )
 
     async def _handle_sync_clock(call: ServiceCall) -> None:

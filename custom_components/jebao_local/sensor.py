@@ -34,6 +34,7 @@ from homeassistant.util.percentage import ranged_value_to_percentage
 
 from .const import DOMAIN
 from .coordinator import JebaoLocalCoordinator
+from .dropouts import DAY_S, WEEK_S
 from .entity import JebaoLocalEntity
 from .fan import FEED_NAMES, MODE_NAMES, SWITCH_NAMES as POWER_NAMES, fan_attr_names, find_attr_name as _find_attr_name
 from .jebao_gizwits.clock import HMS_ATTR, YMD_ATTR, decode_clock
@@ -74,6 +75,7 @@ async def async_setup_entry(
     entities.append(JebaoLastContactSensor(coordinator))
     entities.append(JebaoResponseTimeSensor(coordinator))
     entities.append(JebaoDropoutsSensor(coordinator))
+    entities.append(JebaoReliabilitySensor(coordinator))
     async_add_entities(entities)
 
 
@@ -424,9 +426,61 @@ class JebaoDropoutsSensor(JebaoLocalEntity, RestoreEntity, SensorEntity):
             last.attributes.get("recent") or [],
             dt_util.parse_datetime(last.attributes.get("last_contact") or ""),
             dt_util.parse_datetime(last.attributes.get("offline_since") or ""),
+            dt_util.parse_datetime(last.attributes.get("watching_since") or ""),
         )
         # The Last contact sensor reads the same tracker but restores
         # nothing itself, so nudge every entity to re-read it - otherwise
         # it shows "unknown" until the next poll, which is precisely the
         # wrong answer while a pump is offline at startup.
         self.coordinator.async_update_listeners()
+
+
+class JebaoReliabilitySensor(JebaoLocalEntity, SensorEntity):
+    """Share of the last 24 hours this pump was reachable, with the 7-day
+    figure and the outage counts behind both in the attributes.
+
+    The Dropouts count says how many times a pump fell off; it cannot say
+    whether six drops were six seconds or six hours, and it only ever goes
+    up, so two pumps cannot be compared by it. A percentage can: 99.9%
+    against 91% is the whole answer to "which pump is the flaky one".
+
+    Worked out from the tracker's outage log, so it needs no storage of its
+    own and survives a restart through the Dropouts sensor's restore. The
+    window only counts time this pump has actually been watched (see
+    DropoutTracker.coverage_start) - `window_hours` says how much that is.
+    """
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 1
+    _attr_icon = "mdi:lan-check"
+
+    def __init__(self, coordinator: JebaoLocalCoordinator) -> None:
+        super().__init__(coordinator, "reliability")
+        self._attr_translation_key = "reliability"
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def native_value(self) -> float | None:
+        return self.coordinator.dropouts.uptime_pct(dt_util.utcnow(), DAY_S)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        tracker = self.coordinator.dropouts
+        now = dt_util.utcnow()
+        covered = (now - tracker.coverage_start(now, WEEK_S)).total_seconds()
+        return {
+            **self.jebao_tag,
+            "uptime_7d": tracker.uptime_pct(now, WEEK_S),
+            "outages_24h": tracker.outages_in_window(now, DAY_S),
+            "outages_7d": tracker.outages_in_window(now, WEEK_S),
+            "downtime_24h_s": tracker.downtime_in_window(now, DAY_S),
+            "downtime_7d_s": tracker.downtime_in_window(now, WEEK_S),
+            "longest_outage_7d_s": tracker.longest_outage_s(now, WEEK_S),
+            # How much of the week the figures above actually cover.
+            "window_hours": round(max(covered, 0) / 3600, 1),
+        }

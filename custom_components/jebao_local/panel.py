@@ -31,7 +31,7 @@ CARD_URL = "/jebao_local/jebao-pump-card.js"
 # Bump to bust the browser cache when the card changes - this is the `?v=`
 # on the registered Lovelace resource. Keep in step with CARD_BUILD in
 # lovelace/jebao-pump-card.js, which is what the card reports about itself.
-CARD_VERSION = "0.8.0"
+CARD_VERSION = "0.9.0"
 
 _PANEL_REGISTERED_KEY = "jebao_local_panel_registered"
 _CARD_REGISTERED_KEY = "jebao_local_card_registered"

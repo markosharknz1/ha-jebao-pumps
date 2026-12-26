@@ -25,11 +25,14 @@ from .const import (
     CONF_DID,
     CONF_MAC,
     CONF_PRODUCT_KEY,
+    DEFAULT_NOTIFY_AFTER_MINUTES,
     DISCOVERY_TIMEOUT,
     DOMAIN,
+    OPT_NOTIFY,
+    OPT_NOTIFY_AFTER,
     SESSION_TIMEOUT,
 )
-from .jebao_gizwits.discovery import discover
+from .jebao_gizwits.discovery import DiscoveredDevice, discover
 from .jebao_gizwits.schema import DatapointSchema, load_by_product_key
 from time import monotonic
 
@@ -42,6 +45,20 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class JebaoLocalCoordinator(DataUpdateCoordinator[dict[str, object]]):
+    # Defaults live on the class, not only in __init__: the resilience tests
+    # build a coordinator with __new__ to skip the Home Assistant plumbing,
+    # and every attribute the poll path reads that was set only in __init__
+    # has broken them (twice, once in a release). A class default cannot be
+    # skipped.
+    _dropout_announced = False  # a dropout event is outstanding
+    _dropout_notified = False  # ...and its notification has been raised
+    notify_enabled = True
+    notify_after_s = DEFAULT_NOTIFY_AFTER_MINUTES * 60
+    # Firmware version and hardware string, as the pump reports them in a
+    # discovery reply.
+    firmware: str | None = None
+    hardware: str | None = None
+
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, scan_interval: int) -> None:
         super().__init__(
             hass,
@@ -64,7 +81,10 @@ class JebaoLocalCoordinator(DataUpdateCoordinator[dict[str, object]]):
         self.schema: DatapointSchema = None  # type: ignore[assignment]
         self._session: GizwitsSession | None = None
         self.dropouts = DropoutTracker()
-        self._dropout_announced = False  # a dropout notification is outstanding
+        self.notify_enabled = bool(entry.options.get(OPT_NOTIFY, True))
+        self.notify_after_s = 60 * int(
+            entry.options.get(OPT_NOTIFY_AFTER, DEFAULT_NOTIFY_AFTER_MINUTES)
+        )
 
     async def async_load_schema(self) -> None:
         self.schema = await self.hass.async_add_executor_job(load_by_product_key, self.product_key)
@@ -119,6 +139,18 @@ class JebaoLocalCoordinator(DataUpdateCoordinator[dict[str, object]]):
         session, self._session = self._session, None
         if session is not None:
             await session.close()
+
+    async def async_read_status(self) -> dict[str, object]:
+        """Read the pump now and publish the result, bypassing the debounce.
+
+        A write is followed by async_request_refresh, which Home Assistant
+        holds back for up to ten seconds after a previous refresh. Anything
+        that needs to know what the pump holds *now* - confirming a schedule
+        write landed - cannot wait on that, and should not read stale data.
+        """
+        data = self.schema.decode_status(await self._read_once())
+        self.async_set_updated_data(data)
+        return data
 
     async def _read_once(self) -> bytes:
         """One connect+authenticate+read+close, bounded by a timeout.
@@ -185,42 +217,116 @@ class JebaoLocalCoordinator(DataUpdateCoordinator[dict[str, object]]):
         # startup stays quiet.
         seen_before = self.dropouts.last_contact is not None
         was_online = self.dropouts.offline_since is None
-        self.dropouts.record_failure(utcnow(), failure_kind)
+        now = utcnow()
+        self.dropouts.record_failure(now, failure_kind)
         if was_online and seen_before:
             self._dropout_announced = True
             self._announce_dropout(offline=True)
+        self._maybe_notify_dropout(now)
+        if not was_online:
+            self._refresh_diagnostics()
         raise UpdateFailed(f"Cannot reach {self.did} at {self.host}: {last_err}") from last_err
 
-    def _announce_dropout(self, *, offline: bool) -> None:
-        """Fire an event and raise/clear a persistent notification when this
-        pump drops off the network or returns, so a drop is actively surfaced -
-        not just logged on the diagnostic sensors. The pump keeps running its
-        stored program; only our control/telemetry is lost."""
+    def _refresh_diagnostics(self) -> None:
+        """Let the always-available diagnostics re-read during an outage.
+
+        Home Assistant only tells a coordinator's entities about a failed
+        poll when it follows a successful one; a second, third, hundredth
+        failure is silent. That is right for the controls, which are simply
+        unavailable, and wrong for the entities whose whole job is describing
+        the outage: without this the downtime, the failure kind and the
+        uptime figures all freeze at the moment the pump dropped.
+        """
+        if getattr(self, "_listeners", None):
+            self.async_update_listeners()
+
+    def _maybe_notify_dropout(self, now) -> None:
+        """Raise the "pump offline" notification once the outage has lasted
+        long enough to be worth interrupting someone for.
+
+        The event fires the moment a pump drops, for automations that want
+        it. The notification is for people, and a pump whose WiFi blips for
+        thirty seconds every night trains them to dismiss it unread - at
+        which point it no longer protects the tank on the night a return
+        pump really does stay down.
+        """
+        if not self._dropout_announced or self._dropout_notified or not self.notify_enabled:
+            return
+        since = self.dropouts.offline_since
+        if since is None or (now - since).total_seconds() < self.notify_after_s:
+            return
+        self._dropout_notified = True
         from homeassistant.components import persistent_notification
 
+        label = self._label()
+        persistent_notification.async_create(
+            self.hass,
+            f"{label} has dropped off the network - control and status are "
+            "lost (the pump keeps running its stored program). Check its "
+            "power and WiFi.",
+            title="Jebao pump offline",
+            notification_id=self._notification_id(),
+        )
+
+    def _label(self) -> str:
         from .naming import default_device_name
 
-        label = default_device_name(self.schema.name_en, self.mac, self.did)
-        notif_id = f"{DOMAIN}_dropout_{self.did}"
+        return default_device_name(self.schema.name_en, self.mac, self.did)
+
+    def _notification_id(self) -> str:
+        return f"{DOMAIN}_dropout_{self.did}"
+
+    def _announce_dropout(self, *, offline: bool) -> None:
+        """Fire an event when this pump drops off the network or returns, so
+        a drop is actively surfaced - not just logged on the diagnostic
+        sensors. The pump keeps running its stored program; only our
+        control/telemetry is lost. The notification for people is raised
+        separately, once the outage has lasted (see _maybe_notify_dropout)."""
+        label = self._label()
         if offline:
             _LOGGER.warning("Jebao %s (%s) dropped off the network", label, self.did)
             self.hass.bus.async_fire(
                 f"{DOMAIN}_dropout", {"did": self.did, "name": label, "host": self.host}
-            )
-            persistent_notification.async_create(
-                self.hass,
-                f"{label} has dropped off the network - control and status are "
-                "lost (the pump keeps running its stored program). Check its "
-                "power and WiFi.",
-                title="Jebao pump offline",
-                notification_id=notif_id,
             )
         else:
             _LOGGER.info("Jebao %s (%s) is back online", label, self.did)
             self.hass.bus.async_fire(
                 f"{DOMAIN}_reconnected", {"did": self.did, "name": label, "host": self.host}
             )
-            persistent_notification.async_dismiss(self.hass, notif_id)
+            if self._dropout_notified:
+                self._dropout_notified = False
+                from homeassistant.components import persistent_notification
+
+                persistent_notification.async_dismiss(self.hass, self._notification_id())
+
+    def note_device(self, device: DiscoveredDevice) -> None:
+        """Take what a discovery reply says about this pump.
+
+        The reply carries the module's firmware version and hardware string
+        (4.1.4 and 04D30Q29 on the wavemaker this was built against - see
+        CLAUDE.md), which were parsed and thrown away. On the device page
+        they answer "is it only the pumps on one firmware that drop?" at a
+        glance. Written straight to the device registry rather than through
+        the config entry, so it does not cost a reload - and a pump that
+        takes an update shows the new version the next time it is seen.
+        """
+        firmware, hardware = device.version or None, device.wifi_firmware or None
+        if (firmware, hardware) == (self.firmware, self.hardware) or not (firmware or hardware):
+            return
+        self.firmware, self.hardware = firmware, hardware
+        from homeassistant.helpers import device_registry as dr
+
+        registry = dr.async_get(self.hass)
+        entry = registry.async_get_device(identifiers={(DOMAIN, self.did)})
+        if entry is None:
+            return
+        changes = {}
+        if firmware and entry.sw_version != firmware:
+            changes["sw_version"] = firmware
+        if hardware and entry.hw_version != hardware:
+            changes["hw_version"] = hardware
+        if changes:
+            registry.async_update_device(entry.id, **changes)
 
     async def _try_recover_via_discovery(self) -> bool:
         """The pump's IP may have changed (DHCP lease renewal). Broadcast
@@ -228,6 +334,8 @@ class JebaoLocalCoordinator(DataUpdateCoordinator[dict[str, object]]):
         persist the change into the config entry."""
         devices = await discover(timeout=DISCOVERY_TIMEOUT)
         for device in devices:
+            if device.did == self.did and getattr(self, "hass", None) is not None:
+                self.note_device(device)
             if device.did == self.did and device.ip != self.host:
                 _LOGGER.info("Jebao device %s moved %s -> %s, updating", self.did, self.host, device.ip)
                 self.host = device.ip

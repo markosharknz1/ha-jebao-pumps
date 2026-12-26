@@ -28,6 +28,23 @@ jobs:
       # harmless no-ops when those plugins aren't installed.
       - run: pytest tests/ -q -p no:socket -p no:homeassistant
 
+  real-ha:
+    name: Tests in a real Home Assistant
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Loads the integration into an actual Home Assistant core, in-process.
+      # The job above runs against fakes and cannot show whether a config
+      # entry really loads or what its entities really publish - which is
+      # exactly what went wrong for a pump that was offline at startup.
+      # Pinned: the plugin pins its own Home Assistant, so an unpinned
+      # install would change what is being tested from one run to the next.
+      - run: pip install pytest-homeassistant-custom-component==0.13.205
+      - run: pytest -c pytest-ha.ini -q
+
   hassfest:
     name: Home Assistant manifest (hassfest)
     runs-on: ubuntu-latest

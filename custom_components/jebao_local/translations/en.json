@@ -39,7 +39,13 @@
     "step": {
       "init": {
         "data": {
-          "scan_interval": "Poll interval (seconds)"
+          "scan_interval": "Poll interval (seconds)",
+          "dropout_notify": "Notify me when this pump drops off the network",
+          "dropout_notify_after": "...once it has been unreachable for (minutes)"
+        },
+        "data_description": {
+          "dropout_notify": "Raises a persistent notification, cleared automatically when the pump returns. The jebao_local_dropout event and the Connectivity sensor are unaffected.",
+          "dropout_notify_after": "0 notifies as soon as a pump drops. A few minutes keeps short WiFi blips from burying the notification that matters."
         }
       }
     }
@@ -125,6 +131,9 @@
       },
       "response_time": {
         "name": "Response time"
+      },
+      "reliability": {
+        "name": "Reliability"
       }
     },
     "button": {

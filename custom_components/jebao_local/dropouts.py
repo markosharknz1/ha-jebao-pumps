@@ -13,14 +13,31 @@ coordinator feeds it poll outcomes and the diagnostic sensors read it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-MAX_EVENTS = 20
+# Enough to cover a week for a pump that drops several times a day, which is
+# what the uptime figures are worked out from. Kept well under the recorder's
+# 16 KB limit on a state's attributes (an event is ~110 bytes as JSON).
+MAX_EVENTS = 50
+
+DAY_S = 24 * 60 * 60
+WEEK_S = 7 * DAY_S
 
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
+
+
+def _parse(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -43,9 +60,16 @@ class DropoutTracker:
     failure_kind: str | None = None
     # Completed outages, oldest first: {"start": iso, "end": iso, "duration_s": int}
     events: list[dict[str, Any]] = field(default_factory=list)
+    # When this pump's outcomes first started being recorded. Uptime over
+    # "the last 7 days" is only honest for the part of those 7 days that
+    # was actually watched - without this, a pump added an hour ago would
+    # report a spotless week.
+    watching_since: datetime | None = None
     _seeded: bool = False
 
     def record_success(self, now: datetime, latency_ms: int | None = None) -> None:
+        if self.watching_since is None:
+            self.watching_since = now
         if self.offline_since is not None:
             self.events.append(
                 {
@@ -65,6 +89,8 @@ class DropoutTracker:
             self.last_latency_ms = latency_ms
 
     def record_failure(self, now: datetime, kind: str = "unknown") -> None:
+        if self.watching_since is None:
+            self.watching_since = now
         if self.offline_since is None:
             self.offline_since = now
             self.count += 1
@@ -72,12 +98,79 @@ class DropoutTracker:
         # TCP" and become "gone from the network" as the pump gives up.
         self.failure_kind = kind
 
+    # -- reliability over a rolling window ---------------------------------
+    #
+    # Worked out from the outage log rather than counted separately, so it
+    # survives a restart for free (the log is what the Dropouts sensor
+    # restores). Time Home Assistant itself was not running is not known
+    # either way and is counted as up, unless an outage spans it.
+
+    def _spans(self, now: datetime) -> list[tuple[datetime, datetime]]:
+        spans = []
+        for event in self.events:
+            start, end = _parse(event.get("start")), _parse(event.get("end"))
+            if start is not None and end is not None:
+                spans.append((start, end))
+        if self.offline_since is not None:
+            spans.append((self.offline_since, now))
+        return spans
+
+    def coverage_start(self, now: datetime, window_s: int) -> datetime:
+        """Where the part of the window we can actually speak for begins."""
+        start = now - timedelta(seconds=window_s)
+        if self.watching_since is not None and self.watching_since > start:
+            start = self.watching_since
+        if len(self.events) >= MAX_EVENTS:
+            # The log is full, so anything older than its first entry has
+            # been dropped - don't claim uptime for a stretch whose outages
+            # are no longer on record.
+            oldest = _parse(self.events[0].get("start"))
+            if oldest is not None and oldest > start:
+                start = oldest
+        return start
+
+    def downtime_in_window(self, now: datetime, window_s: int) -> int:
+        """Seconds spent unreachable within the covered part of the window."""
+        start = self.coverage_start(now, window_s)
+        total = 0.0
+        for lo, hi in self._spans(now):
+            lo, hi = max(lo, start), min(hi, now)
+            if hi > lo:
+                total += (hi - lo).total_seconds()
+        return int(total)
+
+    def uptime_pct(self, now: datetime, window_s: int) -> float | None:
+        """Share of the covered window the pump was reachable, or None
+        before anything has been observed."""
+        if self.watching_since is None:
+            return None
+        covered = (now - self.coverage_start(now, window_s)).total_seconds()
+        if covered <= 0:
+            return None
+        down = min(self.downtime_in_window(now, window_s), covered)
+        return round(100.0 * (covered - down) / covered, 2)
+
+    def outages_in_window(self, now: datetime, window_s: int) -> int:
+        start = self.coverage_start(now, window_s)
+        return sum(1 for _lo, hi in self._spans(now) if hi > start)
+
+    def longest_outage_s(self, now: datetime, window_s: int) -> int:
+        start = self.coverage_start(now, window_s)
+        return int(
+            max(
+                ((min(hi, now) - max(lo, start)).total_seconds()
+                 for lo, hi in self._spans(now) if hi > start),
+                default=0,
+            )
+        )
+
     def as_attributes(self) -> dict[str, Any]:
         return {
             "last_contact": _iso(self.last_contact),
             "offline_since": _iso(self.offline_since),
             "last_failure": self.failure_kind,
             "latency_ms": self.last_latency_ms,
+            "watching_since": _iso(self.watching_since),
             "recent": list(self.events),
         }
 
@@ -87,6 +180,7 @@ class DropoutTracker:
         events: list[dict[str, Any]],
         last_contact: datetime | None,
         offline_since: datetime | None,
+        watching_since: datetime | None = None,
     ) -> None:
         """Merge persisted state in after a Home Assistant restart.
 
@@ -103,6 +197,12 @@ class DropoutTracker:
         if self._seeded:
             return
         self._seeded = True
+
+        # The watch began before the restart, not at it.
+        if watching_since is not None and (
+            self.watching_since is None or watching_since < self.watching_since
+        ):
+            self.watching_since = watching_since
 
         # Restored episodes are older than anything observed since boot.
         self.events = (list(events) + self.events)[-MAX_EVENTS:]

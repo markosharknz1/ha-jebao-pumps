@@ -234,16 +234,33 @@ class JebaoLocalOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             return self.async_create_entry(data=user_input)
 
-        from .const import MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL
+        from .const import (
+            DEFAULT_NOTIFY_AFTER_MINUTES,
+            MAX_NOTIFY_AFTER_MINUTES,
+            MAX_SCAN_INTERVAL,
+            MIN_SCAN_INTERVAL,
+            OPT_NOTIFY,
+            OPT_NOTIFY_AFTER,
+        )
 
-        current = self.entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL)
+        options = self.entry.options
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
-                    vol.Required("scan_interval", default=current): vol.All(
+                    vol.Required(
+                        "scan_interval",
+                        default=options.get("scan_interval", DEFAULT_SCAN_INTERVAL),
+                    ): vol.All(
                         vol.Coerce(int), vol.Range(min=MIN_SCAN_INTERVAL, max=MAX_SCAN_INTERVAL)
-                    )
+                    ),
+                    vol.Required(OPT_NOTIFY, default=options.get(OPT_NOTIFY, True)): bool,
+                    vol.Required(
+                        OPT_NOTIFY_AFTER,
+                        default=options.get(OPT_NOTIFY_AFTER, DEFAULT_NOTIFY_AFTER_MINUTES),
+                    ): vol.All(
+                        vol.Coerce(int), vol.Range(min=0, max=MAX_NOTIFY_AFTER_MINUTES)
+                    ),
                 }
             ),
         )

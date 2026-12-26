@@ -310,3 +310,209 @@ def test_an_outage_logs_which_kind_of_failure_it_was(monkeypatch):
 
     assert c.dropouts.events[-1]["kind"] == "off_network"
     assert c.dropouts.failure_kind is None, "kind should clear once it is back"
+
+
+# --- telling people a pump has dropped ---------------------------------------
+# The event fires the moment a pump drops; the notification waits until the
+# outage has lasted. None of this path had a test before, and it is the part
+# that is supposed to get someone to look at a tank.
+
+
+class _Bus:
+    def __init__(self):
+        self.fired = []
+
+    def async_fire(self, name, data=None):
+        self.fired.append(name)
+
+
+class _Hass:
+    def __init__(self):
+        self.bus = _Bus()
+
+
+@pytest.fixture
+def announcing(monkeypatch):
+    """A coordinator wired to a fake bus, fake notifications and a clock
+    the test can move."""
+    import custom_components.jebao_local.coordinator as mod
+    from datetime import datetime, timedelta, timezone
+
+    from homeassistant.components import persistent_notification
+
+    c = make_coordinator(monkeypatch)
+    c.hass = _Hass()
+    c.mac = "aabbccddeeff"
+    c.schema.name_en = "Local Wavemaker (WiFi+BLE)"
+    monkeypatch.setattr(c, "_try_recover_via_discovery", _async_return(False))
+
+    clock = {"now": datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(mod, "utcnow", lambda: clock["now"])
+
+    raised, dismissed = [], []
+    monkeypatch.setattr(
+        persistent_notification, "async_create",
+        lambda hass, message, title=None, notification_id=None: raised.append(notification_id),
+    )
+    monkeypatch.setattr(
+        persistent_notification, "async_dismiss",
+        lambda hass, notification_id: dismissed.append(notification_id),
+    )
+
+    def poll(ok, minutes=0):
+        clock["now"] += timedelta(minutes=minutes)
+        FakeSession.behaviour = {} if ok else {"read_fails": True}
+        if ok:
+            return run(c._async_update_data())
+        with pytest.raises(UpdateFailed):
+            run(c._async_update_data())
+
+    c.poll, c.raised, c.dismissed, c.fired = poll, raised, dismissed, c.hass.bus.fired
+    poll(True)  # it has been seen working, so a drop is a real drop
+    return c
+
+
+def test_the_event_fires_as_soon_as_a_pump_drops(announcing):
+    announcing.poll(False)
+    assert announcing.fired == ["jebao_local_dropout"]
+
+
+def test_the_notification_waits_for_the_outage_to_last(announcing):
+    c = announcing
+    c.notify_after_s = 300
+    c.poll(False)
+    c.poll(False, minutes=2)
+    assert c.raised == [], "notified for an outage shorter than the threshold"
+    c.poll(False, minutes=4)  # six minutes down now
+    assert len(c.raised) == 1
+
+
+def test_the_notification_is_raised_once_per_outage(announcing):
+    c = announcing
+    c.notify_after_s = 0
+    for _ in range(4):
+        c.poll(False, minutes=1)
+    assert len(c.raised) == 1
+    assert c.fired == ["jebao_local_dropout"]
+
+
+def test_a_threshold_of_zero_notifies_immediately(announcing):
+    announcing.notify_after_s = 0
+    announcing.poll(False)
+    assert len(announcing.raised) == 1
+
+
+def test_a_blip_shorter_than_the_threshold_never_notifies(announcing):
+    c = announcing
+    c.notify_after_s = 300
+    c.poll(False)
+    c.poll(True, minutes=1)
+    assert c.raised == [] and c.dismissed == []
+    # The event pair still tells automations it happened.
+    assert c.fired == ["jebao_local_dropout", "jebao_local_reconnected"]
+
+
+def test_recovery_clears_the_notification_it_raised(announcing):
+    c = announcing
+    c.notify_after_s = 0
+    c.poll(False)
+    c.poll(True, minutes=10)
+    assert c.dismissed == c.raised and len(c.dismissed) == 1
+    # ...and the next outage gets a notification of its own.
+    c.poll(False, minutes=1)
+    assert len(c.raised) == 2
+
+
+def test_notifications_can_be_switched_off_without_losing_the_event(announcing):
+    c = announcing
+    c.notify_enabled = False
+    c.notify_after_s = 0
+    c.poll(False)
+    c.poll(False, minutes=30)
+    assert c.raised == []
+    assert c.fired == ["jebao_local_dropout"]
+
+
+def test_a_pump_that_was_never_seen_working_stays_quiet(monkeypatch):
+    """Offline at startup is not a drop - nothing was working to lose."""
+    c = make_coordinator(monkeypatch, read_fails=True)
+    c.hass = _Hass()
+    c.notify_after_s = 0
+    monkeypatch.setattr(c, "_try_recover_via_discovery", _async_return(False))
+    with pytest.raises(UpdateFailed):
+        run(c._async_update_data())
+    assert c.hass.bus.fired == []
+
+
+def test_diagnostics_keep_updating_while_a_pump_stays_down(announcing):
+    """Home Assistant only tells entities about a failed poll when it
+    follows a good one, so the downtime and uptime figures froze at the
+    moment of the drop."""
+    c = announcing
+    nudges = []
+    c._listeners = {object(): None}
+    c.async_update_listeners = lambda: nudges.append(1)
+    c.poll(False)
+    assert nudges == [], "the first failure is announced by Home Assistant itself"
+    c.poll(False, minutes=1)
+    c.poll(False, minutes=1)
+    assert len(nudges) == 2
+
+
+# --- firmware ----------------------------------------------------------------
+
+
+class _Registry:
+    def __init__(self, sw_version=None, hw_version=None):
+        self.device = type(
+            "Device", (), {"id": "dev1", "sw_version": sw_version, "hw_version": hw_version}
+        )()
+        self.updates = []
+
+    def async_get_device(self, identifiers):
+        return self.device
+
+    def async_update_device(self, device_id, **changes):
+        self.updates.append(changes)
+        for key, value in changes.items():
+            setattr(self.device, key, value)
+
+
+def _discovered(hardware="04D30Q29", firmware="4.1.4"):
+    from custom_components.jebao_local.jebao_gizwits.discovery import DiscoveredDevice
+
+    return DiscoveredDevice(
+        ip="10.0.0.5", did="testdid", mac_hex="aabbccddeeff", wifi_firmware=hardware,
+        product_key="0" * 32, api_server="", version=firmware, extra=b"",
+    )
+
+
+def test_firmware_from_a_discovery_reply_reaches_the_device_page(monkeypatch):
+    from homeassistant.helpers import device_registry as dr
+
+    c = make_coordinator(monkeypatch)
+    c.hass = _Hass()
+    registry = _Registry()
+    monkeypatch.setattr(dr, "async_get", lambda hass: registry)
+
+    c.note_device(_discovered())
+    assert (c.firmware, c.hardware) == ("4.1.4", "04D30Q29")
+    assert registry.updates == [{"sw_version": "4.1.4", "hw_version": "04D30Q29"}]
+
+    # Seeing the same versions again is not worth a registry write...
+    c.note_device(_discovered())
+    assert len(registry.updates) == 1
+    # ...but an updated pump shows its new firmware, and only that changes.
+    c.note_device(_discovered(firmware="4.1.6"))
+    assert registry.updates[-1] == {"sw_version": "4.1.6"}
+
+
+def test_a_reply_with_no_versions_changes_nothing(monkeypatch):
+    from homeassistant.helpers import device_registry as dr
+
+    c = make_coordinator(monkeypatch)
+    c.hass = _Hass()
+    registry = _Registry(sw_version="known")
+    monkeypatch.setattr(dr, "async_get", lambda hass: registry)
+    c.note_device(_discovered(hardware="", firmware=""))
+    assert c.firmware is None and registry.updates == []

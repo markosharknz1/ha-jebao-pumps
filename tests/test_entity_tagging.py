@@ -75,11 +75,12 @@ def _wavemaker():
         lambda c: sensor.JebaoScheduleSensor(c),
         lambda c: sensor.JebaoDropoutsSensor(c),
         lambda c: binary_sensor.JebaoConnectivityBinarySensor(c),
+        lambda c: sensor.JebaoReliabilitySensor(c),
     ],
-    ids=["schedule", "dropouts", "connectivity"],
+    ids=["schedule", "dropouts", "connectivity", "reliability"],
 )
 def test_entities_with_their_own_attributes_still_carry_the_tag(factory):
-    """These three override extra_state_attributes. An override replaces the
+    """These override extra_state_attributes. An override replaces the
     base property outright, so each has to merge the tag back in - exactly
     the kind of thing that gets forgotten when a fourth one is added."""
     entity = factory(_TrackingCoordinator(_wavemaker()))
@@ -100,3 +101,60 @@ def test_tags_survive_a_device_rename(product_key):
         entity.entity_id = "sensor.renamed_by_the_user"
         entity._attr_suggested_object_id = "renamed_by_the_user"  # noqa: SLF001
         assert entity.jebao_tag == before
+
+
+# --- a pump that has never answered -----------------------------------------
+#
+# Setup used to give up (and retry later) when a pump did not answer at
+# startup, which left it with no entities at all - nothing on the card,
+# nothing for an automation to watch, no way to see it was the one that was
+# down. The entry now loads regardless, so every entity has to be buildable
+# and readable before the pump has said a single thing.
+
+
+def _diagnostic_entities(coordinator):
+    return [
+        sensor.JebaoLastContactSensor(coordinator),
+        sensor.JebaoResponseTimeSensor(coordinator),
+        sensor.JebaoDropoutsSensor(coordinator),
+        sensor.JebaoReliabilitySensor(coordinator),
+        binary_sensor.JebaoConnectivityBinarySensor(coordinator),
+    ]
+
+
+def _read_like_home_assistant(entity):
+    """What Home Assistant reads when it writes an entity's state: always
+    whether it is available and its capabilities, and the state itself and
+    its attributes only when it is."""
+    if entity.available:
+        # Not `state` itself: Home Assistant's own wrapper needs the entity
+        # to be on a platform. These are what it is computed from.
+        for prop in ("is_on", "native_value", "current_option", "percentage", "preset_mode"):
+            getattr(entity, prop, None)
+        return entity.extra_state_attributes
+    entity.capability_attributes  # noqa: B018
+    return None
+
+
+@pytest.mark.parametrize("product_key", ALL_KEYS)
+def test_every_entity_can_be_built_and_read_before_the_pump_has_answered(product_key):
+    schema = load_by_product_key(product_key)
+    coordinator = _TrackingCoordinator(schema)
+    coordinator.data = None
+    coordinator.last_update_success = False
+    entities = build_entities(schema)
+    for entity in entities:
+        entity.coordinator = coordinator
+    for entity in entities + _diagnostic_entities(coordinator):
+        _read_like_home_assistant(entity)
+
+
+def test_the_outage_sensors_stay_readable_while_the_pump_is_down():
+    """Describing the outage is their whole job - going unavailable along
+    with the pump would hide exactly what they are there to show."""
+    coordinator = _TrackingCoordinator(_wavemaker())
+    coordinator.data = None
+    coordinator.last_update_success = False
+    for entity in _diagnostic_entities(coordinator):
+        assert entity.available, type(entity).__name__
+        assert entity.extra_state_attributes["jebao_did"] == DID

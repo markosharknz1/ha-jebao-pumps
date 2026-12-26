@@ -44,10 +44,24 @@ class _FakeCoordinator:
         # one inherit it by label (see services._live_mode_label).
         self.data = {"Mode": 0}  # base wavemaker: 0 = classic wave
         self.writes = []
+        self.reads = 0
+        # How many slots of each control frame the "pump" takes. None means
+        # all of them; 1 models firmware that only acts on the first slot of
+        # a batch, which is the assumption the read-back exists to catch.
+        self.accepts_per_frame = None
+        # Slots the pump never stores, however they are sent.
+        self.refuses = set()
 
     async def async_write(self, values):
         self.writes.append(values)
-        self.data.update(values)
+        taken = list(values.items())
+        if self.accepts_per_frame is not None:
+            taken = taken[: self.accepts_per_frame]
+        self.data.update({k: v for k, v in taken if k not in self.refuses})
+
+    async def async_read_status(self):
+        self.reads += 1
+        return self.data
 
     @property
     def written(self):
@@ -268,3 +282,101 @@ async def test_naming_every_mode_works_even_without_a_live_mode(call_service):
         steps=[{"speed": 100, "hours": 2, "mode": "sine wave"}],
     )
     assert decode_slot(0, coordinator.written[slot_attr_name(0)]).mode == 2
+
+
+# --- reading the schedule back ------------------------------------------
+#
+# A control frame is acknowledged on receipt, not on being acted on, and
+# sending several slots per frame is an assumption about the firmware. None
+# of this had ever been run against a real pump, so a pump that took part
+# of a batch would have been left running half a program in silence.
+
+
+@pytest.fixture(autouse=True)
+def _no_waiting(monkeypatch):
+    monkeypatch.setattr(services_mod, "_VERIFY_DELAY", 0)
+
+
+@pytest.mark.asyncio
+async def test_a_program_is_read_back_after_it_is_written(call_service):
+    coordinator = call_service.coordinator
+    await call_service(
+        "set_program", device_id="d1",
+        steps=[{"speed": 100, "hours": 4}, {"speed": 40, "hours": 6}], start="08:00",
+    )
+    assert coordinator.reads >= 1, "the write was never confirmed against the pump"
+
+
+@pytest.mark.asyncio
+async def test_a_pump_that_takes_one_slot_per_frame_still_gets_the_whole_program(call_service):
+    coordinator = call_service.coordinator
+    coordinator.accepts_per_frame = 1
+    await call_service(
+        "set_program", device_id="d1",
+        steps=[{"speed": 100, "hours": 4}, {"speed": 40, "hours": 6}, {"speed": 70, "hours": 2}],
+        start="08:00",
+    )
+    held = [decode_slot(i, coordinator.data[slot_attr_name(i)]) for i in range(3)]
+    assert [(s.start_hour, s.flow) for s in held] == [(8, 100), (12, 40), (18, 70)]
+    # ...and it got there by falling back to one slot per frame, not by luck.
+    assert any(len(batch) == 1 for batch in coordinator.writes)
+
+
+@pytest.mark.asyncio
+async def test_a_slot_the_pump_will_not_store_is_reported_not_swallowed(call_service):
+    from homeassistant.exceptions import HomeAssistantError
+
+    coordinator = call_service.coordinator
+    coordinator.refuses = {slot_attr_name(1)}
+    with pytest.raises(HomeAssistantError) as err:
+        await call_service(
+            "set_program", device_id="d1",
+            steps=[{"speed": 100, "hours": 4}, {"speed": 40, "hours": 6}], start="08:00",
+        )
+    message = str(err.value)
+    assert slot_attr_name(1) in message, message
+    assert "1 of 2" in message, message
+
+
+@pytest.mark.asyncio
+async def test_an_unconfirmed_program_does_not_switch_the_timer_on(call_service):
+    """Enabling the timer on a schedule known to be wrong would start the
+    pump running it."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    coordinator = call_service.coordinator
+    attr = _timer_attr(coordinator)
+    coordinator.data[attr] = False
+    coordinator.refuses = {slot_attr_name(0)}
+    with pytest.raises(HomeAssistantError):
+        await call_service(
+            "set_program", device_id="d1", steps=[{"speed": 100, "hours": 4}], start="08:00",
+        )
+    assert coordinator.data[attr] is False
+
+
+@pytest.mark.asyncio
+async def test_a_single_period_is_confirmed_too(call_service):
+    from homeassistant.exceptions import HomeAssistantError
+
+    coordinator = call_service.coordinator
+    coordinator.refuses = {slot_attr_name(5)}
+    with pytest.raises(HomeAssistantError):
+        await call_service(
+            "set_schedule_slot", device_id="d1", slot=5,
+            start_hour=8, start_minute=0, end_hour=9, end_minute=0, mode=4, flow=50,
+        )
+
+
+@pytest.mark.asyncio
+async def test_clearing_only_needs_the_slot_to_read_back_as_cleared(call_service):
+    """What a pump leaves in the bytes of a disabled slot is its own
+    business - demanding all zeroes would fail a clear that worked."""
+    coordinator = call_service.coordinator
+    name = slot_attr_name(0)
+    coordinator.data[name] = encode_slot(
+        start_hour=8, start_minute=0, end_hour=9, end_minute=0, mode=4, flow=50,
+        slot_len=len(services_mod.clear_slot(services_mod.schedule_slot_len(coordinator.schema))),
+    )
+    await call_service("clear_schedule_slot", device_id="d1", slot=0)
+    assert not services_mod.is_slot_enabled(coordinator.data[name])
