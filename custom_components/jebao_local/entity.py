@@ -46,6 +46,16 @@ class JebaoLocalEntity(CoordinatorEntity[JebaoLocalCoordinator]):
             name=default_device_name(coordinator.schema.name_en, coordinator.mac, coordinator.did),
             manufacturer="Jebao",
             model=coordinator.schema.name_en,
+            # Home Assistant's Device info card has no address row, and the
+            # only connection type it prints is the MAC. It does print
+            # model_id, in brackets after the model, so the address goes
+            # there, labelled: "Aquarium Pump (WiFi+BLE) (IP 10.0.0.81)".
+            # This is the base class of every entity, so every pump gets it.
+            # It comes from the config entry, not from the pump, so it is
+            # there for a pump that is unreachable - which is when you want
+            # it, to go and ping the thing. A pump that changes address
+            # updates the entry, which reloads it, which rebuilds this.
+            model_id=f"IP {coordinator.host}" if coordinator.host else None,
             configuration_url=f"http://{coordinator.host}:{TCP_PORT}",
         )
 

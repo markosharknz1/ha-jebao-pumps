@@ -18,7 +18,7 @@ from pytest_homeassistant_custom_component.common import async_fire_time_changed
 from custom_components.jebao_local.const import DOMAIN
 from custom_components.jebao_local.diagnostics import async_get_config_entry_diagnostics
 
-from .conftest import DID, MAC, setup
+from .conftest import DID, HOST, MAC, setup
 
 
 def _states(hass: HomeAssistant, entry) -> dict[str, object]:
@@ -150,3 +150,23 @@ async def test_diagnostics_download_for_an_offline_pump(hass, pump, entry):
     assert out["coordinator"]["last_update_success"] is False
     assert out["dropouts"]["last_failure"] == "off_network"
     assert any(e["role"] == "connectivity" and e["state"] == "off" for e in out["entities"])
+
+
+async def test_the_address_is_on_the_device_page_even_for_an_offline_pump(hass, pump, entry):
+    """It comes from the config entry, so a pump that has never answered
+    still shows where Home Assistant is looking for it."""
+    pump.online = False
+    await setup(hass, entry)
+    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, DID)})
+    assert device.model_id == f"IP {HOST}"
+
+
+async def test_the_address_follows_a_pump_that_moves(hass, pump, entry):
+    await setup(hass, entry)
+    # What rediscovery and the DHCP flow both do when a pump turns up on a
+    # new address: update the entry, which reloads it.
+    hass.config_entries.async_update_entry(entry, data={**entry.data, "host": "10.0.0.99"})
+    await hass.async_block_till_done()
+    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, DID)})
+    assert device.model_id == "IP 10.0.0.99"
+    assert device.configuration_url.startswith("http://10.0.0.99")

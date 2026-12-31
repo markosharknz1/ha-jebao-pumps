@@ -34,7 +34,7 @@ const ENTITY_RE = /^(switch|select|number|binary_sensor|fan|sensor)\.jebao_([a-z
 // reach the browser?" is the first question to settle whenever the card
 // misbehaves after an upgrade - this answers it without guesswork. Keep in
 // step with CARD_VERSION in panel.py, which is what busts that cache.
-const CARD_BUILD = "0.9.0";
+const CARD_BUILD = "0.9.1";
 
 // Cosmetic English labels for the wave-mode enum - the device's Mode select
 // only speaks these Chinese strings (see custom_components/jebao_local/

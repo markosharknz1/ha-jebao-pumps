@@ -237,3 +237,12 @@ def test_every_bundled_product_gets_a_name_distinct_from_its_model():
         schema = load_by_product_key(product_key)
         name = default_device_name(schema.name_en, "24ec4aeea4d4", "somedid")
         assert name and name != schema.name_en, schema.name_en
+
+
+@pytest.mark.parametrize("product_key", ALL_KEYS)
+def test_every_device_carries_its_address(product_key):
+    """The Device info card has no address row; the address rides on the
+    model line. Every entity of every product has to say the same thing,
+    or the device page shows whichever entity registered last."""
+    entities = build_entities(load_by_product_key(product_key))
+    assert {e._attr_device_info.get("model_id") for e in entities} == {"IP 10.0.0.5"}

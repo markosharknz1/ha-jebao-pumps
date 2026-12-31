@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here.
 
+## 0.9.1
+
+- **Every pump's IP address is on its device page**, in the Device info
+  card next to the model: "Aquarium Pump (WiFi+BLE) (IP 10.0.0.81)". Home
+  Assistant's card has no address row of its own, so it rides on the model
+  line. It is the address Home Assistant has on file, so it is shown for an
+  unreachable pump too, and follows the pump if its address changes.
+  Minimum Home Assistant is now 2024.8.
+
 ## 0.9.0
 
 - **Fixed: a pump that was offline when Home Assistant started was missing
